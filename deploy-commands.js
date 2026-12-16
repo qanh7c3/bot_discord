@@ -1,4 +1,4 @@
-import { REST, Routes, SlashCommandBuilder } from 'discord.js';
+import { PermissionFlagsBits, REST, Routes, SlashCommandBuilder } from 'discord.js';
 
 export const commands = [
   new SlashCommandBuilder()
@@ -36,6 +36,7 @@ export const commands = [
   new SlashCommandBuilder()
     .setName('config')
     .setDescription('Cấu hình bot (Chỉ dành cho chủ sở hữu bot)')
+    .setDefaultMemberPermissions(PermissionFlagsBits.Administrator)
     .addSubcommand((sub) =>
       sub.setName('status').setDescription('Xem trạng thái cài đặt hiện tại của bot')
     )
@@ -45,25 +46,6 @@ export const commands = [
         .setDescription('Bật hoặc tắt tự động đọc kết quả tra cứu vào kênh thoại')
         .addBooleanOption((opt) =>
           opt.setName('enabled').setDescription('Bật (True) hoặc Tắt (False)').setRequired(true)
-        )
-    )
-    .addSubcommand((sub) =>
-      sub
-        .setName('whitelist')
-        .setDescription('Quản lý người dùng được phép sử dụng bot')
-        .addStringOption((opt) =>
-          opt
-            .setName('action')
-            .setDescription('Hành động quản lý quyền')
-            .setRequired(true)
-            .addChoices(
-              { name: 'Thêm người dùng', value: 'add' },
-              { name: 'Xóa người dùng', value: 'remove' },
-              { name: 'Cho phép tất cả (Reset)', value: 'reset' }
-            )
-        )
-        .addUserOption((opt) =>
-          opt.setName('user').setDescription('Chọn @tên người dùng').setRequired(false)
         )
     ),
 ];

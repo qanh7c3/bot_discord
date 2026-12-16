@@ -41,6 +41,12 @@ try {
   }
 } catch {}
 
+if (process.env.ALLOWED_USERS && process.env.ALLOWED_USERS.trim()) {
+  botConfig.allowedUsers = process.env.ALLOWED_USERS.split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
 function saveConfig() {
   try {
     fs.writeFileSync(CONFIG_PATH, JSON.stringify(botConfig, null, 2));
@@ -693,6 +699,12 @@ function isOwner(user) {
   return user.id === ownerId || user.id === client.application?.owner?.id;
 }
 
+function isUserAllowed(user) {
+  if (isOwner(user)) return true;
+  if (botConfig.allowedUsers.length === 0) return true;
+  return botConfig.allowedUsers.includes(user.id);
+}
+
 client.once(Events.ClientReady, async (readyClient) => {
   console.log(`Bot đã kết nối thành công: ${readyClient.user.tag}`);
   try {
@@ -718,16 +730,19 @@ client.on(Events.InteractionCreate, async (interaction) => {
     ]);
     if (!musicButtons.has(interaction.customId)) return;
 
-    if (botConfig.allowedUsers.length > 0 && !isOwner(interaction.user)) {
-      if (!botConfig.allowedUsers.includes(interaction.user.id)) {
-        await interaction.reply({ content: '❌ Bạn không có quyền sử dụng bot này.', flags: MessageFlags.Ephemeral });
-        return;
-      }
+    if (!isUserAllowed(interaction.user)) {
+      await interaction.reply({ content: '❌ Bạn không có quyền sử dụng hoặc điều khiển bot này.', flags: MessageFlags.Ephemeral });
+      return;
     }
 
     const player = kazagumo.players.get(interaction.guildId);
     if (!player) {
       await interaction.reply({ content: 'ℹ️ Hiện tại bot không phát nhạc trong server này.', flags: MessageFlags.Ephemeral });
+      return;
+    }
+
+    if (!isOwner(interaction.user) && player.voiceId && interaction.member?.voice?.channelId !== player.voiceId) {
+      await interaction.reply({ content: '❌ Bạn phải ở cùng kênh thoại với bot để điều khiển nhạc.', flags: MessageFlags.Ephemeral });
       return;
     }
 
@@ -876,47 +891,24 @@ client.on(Events.InteractionCreate, async (interaction) => {
     }
 
     if (sub === 'whitelist') {
-      const action = interaction.options.getString('action');
-      const targetUser = interaction.options.getUser('user');
-
-      if (action === 'add' || action === 'add_user') {
-        if (!targetUser) {
-          await interaction.editReply('⚠️ Vui lòng chọn người dùng cần thêm vào danh sách.');
-          return;
-        }
-        if (!botConfig.allowedUsers.includes(targetUser.id)) {
-          botConfig.allowedUsers.push(targetUser.id);
-          saveConfig();
-        }
-        await interaction.editReply(`✅ Đã thêm người dùng <@${targetUser.id}> vào danh sách được phép dùng bot.`);
-        return;
-      }
-
-      if (action === 'remove' || action === 'remove_user') {
-        if (!targetUser) {
-          await interaction.editReply('⚠️ Vui lòng chọn người dùng cần xóa khỏi danh sách.');
-          return;
-        }
-        botConfig.allowedUsers = botConfig.allowedUsers.filter((id) => id !== targetUser.id);
-        saveConfig();
-        await interaction.editReply(`✅ Đã xóa người dùng <@${targetUser.id}> khỏi danh sách.`);
-        return;
-      }
-
-      if (action === 'reset') {
-        botConfig.allowedUsers = [];
-        saveConfig();
-        await interaction.editReply('✅ Đã đặt lại quyền: Cho phép tất cả mọi người sử dụng bot.');
-        return;
-      }
+      await interaction.editReply('❌ Chức năng quản lý danh sách người dùng đã được ẩn khỏi Discord (chỉ chỉnh qua file `config.json` hoặc biến môi trường `ALLOWED_USERS`).');
+      return;
     }
     return;
   }
 
   if (commandName === 'stop') {
+    if (!isUserAllowed(interaction.user)) {
+      await interaction.editReply('❌ Bạn không có quyền sử dụng bot này. Vui lòng liên hệ chủ bot.');
+      return;
+    }
     const player = kazagumo.players.get(interaction.guildId);
     if (!player) {
       await interaction.editReply('❌ Hiện tại bot không phát nhạc hoặc đọc voice trong server này.');
+      return;
+    }
+    if (!isOwner(interaction.user) && player.voiceId && interaction.member?.voice?.channelId !== player.voiceId) {
+      await interaction.editReply('❌ Bạn phải ở cùng kênh thoại với bot mới có thể dừng phát.');
       return;
     }
     player.destroy();
@@ -925,13 +917,9 @@ client.on(Events.InteractionCreate, async (interaction) => {
   }
 
   if (commandName === 'ask') {
-    const hasRestrictions = botConfig.allowedUsers.length > 0;
-    if (hasRestrictions && !isOwner(interaction.user)) {
-      const userAllowed = botConfig.allowedUsers.includes(interaction.user.id);
-      if (!userAllowed) {
-        await interaction.editReply('❌ Bạn không có quyền sử dụng bot này. Vui lòng liên hệ chủ bot.');
-        return;
-      }
+    if (!isUserAllowed(interaction.user)) {
+      await interaction.editReply('❌ Bạn không có quyền sử dụng bot này. Vui lòng liên hệ chủ bot.');
+      return;
     }
 
     const source = interaction.options.getString('source');
