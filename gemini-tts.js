@@ -49,35 +49,40 @@ export async function generateSpeechBuffer(text, voice = 'vi-VN-HoaiMyNeural') {
   }
 
   const voiceCandidates = [voice, 'vi-VN-NamMinhNeural'];
+  const formatCandidates = ['audio-24khz-96kbitrate-mono-mp3', 'audio-24khz-48kbitrate-mono-mp3'];
+  let lastError = null;
 
   for (const v of voiceCandidates) {
-    try {
-      const tts = new EdgeTTS({
-        voice: v,
-        lang: 'vi-VN',
-        outputFormat: 'audio-24khz-48kbitrate-mono-mp3',
-        timeout: 15000,
-      });
+    for (const outputFormat of formatCandidates) {
+      try {
+        const tts = new EdgeTTS({
+          voice: v,
+          lang: 'vi-VN',
+          outputFormat,
+          timeout: 15000,
+        });
 
-      const chunks = [];
-      for await (const chunk of tts.streamAudio(sanitizedText)) {
-        if (Buffer.isBuffer(chunk)) {
-          chunks.push(chunk);
+        const chunks = [];
+        for await (const chunk of tts.streamAudio(sanitizedText)) {
+          if (Buffer.isBuffer(chunk)) {
+            chunks.push(chunk);
+          }
         }
-      }
 
-      if (!chunks.length) {
-        throw new Error(`Không nhận được dữ liệu âm thanh từ Edge TTS (${v}).`);
-      }
+        if (!chunks.length) {
+          throw new Error(`Không nhận được dữ liệu âm thanh từ Edge TTS (${v}, ${outputFormat}).`);
+        }
 
-      return Buffer.concat(chunks);
-    } catch (err) {
-      console.error(`Lỗi khi tạo giọng đọc Edge-TTS với voice ${v}:`, err.message);
-      if (v === voiceCandidates[voiceCandidates.length - 1]) {
-        throw err;
+        return Buffer.concat(chunks);
+      } catch (err) {
+        lastError = err;
+        console.error(`Lỗi khi tạo giọng đọc Edge-TTS (${v}, ${outputFormat}):`, err.message);
+        await new Promise((r) => setTimeout(r, 400));
       }
     }
   }
+
+  throw lastError || new Error('Không thể tạo giọng đọc Edge-TTS.');
 }
 
 export async function askGeminiAndSpeak(prompt) {

@@ -15,9 +15,9 @@ process.on('uncaughtException', (err) => {
   console.error('Uncaught Exception:', err);
 });
 
-const { Client, GatewayIntentBits, Events, Options, ActionRowBuilder, ButtonBuilder, ButtonStyle } = await import('discord.js');
+const { Client, GatewayIntentBits, Events, Options, ActionRowBuilder, ButtonBuilder, ButtonStyle, MessageFlags } = await import('discord.js');
 const { Agent } = await import('undici');
-const { Connectors } = await import('shoukaku');
+const { Connectors, Constants } = await import('shoukaku');
 const { Kazagumo } = await import('kazagumo');
 const { default: Groq } = await import('groq-sdk');
 const { askGemini, askGeminiAndSpeak } = await import('./gemini-tts.js');
@@ -58,9 +58,15 @@ const server = http.createServer((req, res) => {
     res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
     const tokenInfo = process.env.DISCORD_TOKEN ? `${process.env.DISCORD_TOKEN.slice(0, 6)}...${process.env.DISCORD_TOKEN.slice(-4)} (len:${process.env.DISCORD_TOKEN.length})` : 'MISSING';
     const shardStatus = client.ws.shards.first()?.status ?? 'no-shard';
+    const connectedNodes = typeof kazagumo !== 'undefined'
+      ? [...kazagumo.shoukaku.nodes.values()]
+          .filter((n) => n.state === Constants.State.CONNECTED)
+          .map((n) => `${n.name}(${n.stats?.playingPlayers ?? '?'})`)
+          .join(', ') || 'none'
+      : 'init';
     const botStatus = client.isReady()
-      ? `Bot is running! [Node ${process.version}] Discord: ONLINE (${client.user?.tag || ''}) - Guilds: ${client.guilds.cache.size} | Last: ${lastInteraction} | Err: ${lastInteractionError} | Debug: ${lastDebug}`
-      : `Bot is running! [Node ${process.version}] Discord: OFFLINE (ws: ${client.ws.status}, shard: ${shardStatus}, loginResolved: ${loginResolved}, error: ${loginError || 'none'}, token: ${tokenInfo}, debug: ${lastDebug}) | Last: ${lastInteraction} | Err: ${lastInteractionError}`;
+      ? `Bot is running! [Node ${process.version}] Discord: ONLINE (${client.user?.tag || ''}) - Guilds: ${client.guilds.cache.size} | Nodes: ${connectedNodes} | Last: ${lastInteraction} | Err: ${lastInteractionError} | Debug: ${lastDebug}`
+      : `Bot is running! [Node ${process.version}] Discord: OFFLINE (ws: ${client.ws.status}, shard: ${shardStatus}, loginResolved: ${loginResolved}, error: ${loginError || 'none'}, token: ${tokenInfo}, debug: ${lastDebug}) | Nodes: ${connectedNodes} | Last: ${lastInteraction} | Err: ${lastInteractionError}`;
     res.end(botStatus);
   } else {
     res.writeHead(405);
@@ -119,6 +125,30 @@ client.rest.get = async (route, options) => {
 
 const Nodes = [
   {
+    name: 'naig-v4',
+    url: 'lavalink.naig.me:443',
+    auth: 'naig1229',
+    secure: true,
+  },
+  {
+    name: 'trinium-v4',
+    url: 'lavalink-v4.triniumhost.com:443',
+    auth: 'free',
+    secure: true,
+  },
+  {
+    name: 'vinster-v4',
+    url: 'freelavalinkvinster.in:443',
+    auth: 'youshallnotpass',
+    secure: true,
+  },
+  {
+    name: 'serenetia-v4',
+    url: 'lavalinkv4.serenetia.com:443',
+    auth: 'https://seretia.link/discord',
+    secure: true,
+  },
+  {
     name: 'millohost-v4',
     url: 'lava-v4.millohost.my.id:443',
     auth: 'https://discord.gg/mjS5J2K3ep',
@@ -126,9 +156,46 @@ const Nodes = [
   },
 ];
 
+const NODE_META = {
+  'naig-v4': { capabilities: new Set(['youtube_music', 'youtube', 'http']), bias: 0 },
+  'trinium-v4': { capabilities: new Set(['youtube_music', 'youtube', 'http']), bias: 10 },
+  'vinster-v4': { capabilities: new Set(['youtube_music', 'youtube', 'spotify', 'http']), bias: 20 },
+  'serenetia-v4': { capabilities: new Set(['youtube_music', 'youtube', 'spotify', 'soundcloud', 'http']), bias: 30 },
+  'millohost-v4': { capabilities: new Set(['youtube_music', 'youtube', 'spotify', 'soundcloud', 'http']), bias: 2000 },
+};
+
+/**
+ * Score a connected Lavalink node by live load, CPU, dropped frames, and tier bias (lower is smoother).
+ */
+function scoreNode(node) {
+  const meta = NODE_META[node.name] || { bias: 100 };
+  const stats = node.stats || {};
+  const playing = stats.playingPlayers || 0;
+  const lavaLoad = stats.cpu?.lavalinkLoad || 0;
+  const sysLoad = stats.cpu?.systemLoad || 0;
+  const deficit = stats.frameStats?.deficit || 0;
+  const nulled = stats.frameStats?.nulled || 0;
+  return playing * 3 + lavaLoad * 500 + sysLoad * 100 + deficit * 50 + nulled * 25 + meta.bias;
+}
+
+/**
+ * Return connected Lavalink nodes sorted from lowest load/jitter to highest.
+ */
+function getRankedNodes(capability = null, excludeNames = []) {
+  const exclude = new Set(excludeNames);
+  const connected = [...kazagumo.shoukaku.nodes.values()].filter(
+    (node) => node.state === Constants.State.CONNECTED && !exclude.has(node.name)
+  );
+  const filtered = capability
+    ? connected.filter((node) => NODE_META[node.name]?.capabilities.has(capability))
+    : connected;
+  const pool = filtered.length ? filtered : connected;
+  return pool.sort((a, b) => scoreNode(a) - scoreNode(b));
+}
+
 const kazagumo = new Kazagumo(
   {
-    defaultSearchEngine: 'youtube',
+    defaultSearchEngine: 'youtube_music',
     send: (guildId, payload) => {
       const guild = client.guilds.cache.get(guildId);
       if (guild) guild.shard.send(payload);
@@ -137,11 +204,13 @@ const kazagumo = new Kazagumo(
   new Connectors.DiscordJS(client),
   Nodes,
   {
+    nodeResolver: (nodes) =>
+      getRankedNodes('youtube_music')[0] || [...nodes.values()].find((n) => n.state === Constants.State.CONNECTED),
     moveOnDisconnect: true,
     resume: false,
-    reconnectTries: 5,
-    reconnectInterval: 5,
-    restTimeout: 10000,
+    reconnectTries: 8,
+    reconnectInterval: 10,
+    restTimeout: 12000,
   }
 );
 
@@ -151,6 +220,83 @@ kazagumo.shoukaku.on('ready', (name) => {
 
 kazagumo.shoukaku.on('error', (name, error) => {
   console.error(`Lỗi Lavalink Node [${name}]:`, error.message);
+});
+
+async function failoverPlayerTrack(player, reasonLabel) {
+  if (!player) return;
+  const track = player.queue.current;
+  if (!track) return;
+
+  const trackKey = track.uri || track.title || 'unknown';
+  if (player.data.get('failoverRetried') === trackKey) return;
+
+  const failedNodeName = player.shoukaku?.node?.name;
+  const nextNode = getRankedNodes('youtube_music', failedNodeName ? [failedNodeName] : [])[0];
+  if (!nextNode) return;
+
+  const { guildId, voiceId, textId } = player;
+  const remainingQueue = [...player.queue];
+
+  try {
+    player.destroy();
+    const newPlayer = await kazagumo.createPlayer({
+      guildId,
+      textId,
+      voiceId,
+      deaf: true,
+      volume: 100,
+      nodeName: nextNode.name,
+    });
+    newPlayer.data.set('failoverRetried', trackKey);
+
+    let res = track.uri
+      ? await kazagumo.search(track.uri, { requester: track.requester, nodeName: nextNode.name }).catch(() => null)
+      : null;
+    if (!res?.tracks?.length && track.title) {
+      res = await kazagumo
+        .search(track.title, { requester: track.requester, engine: 'youtube_music', nodeName: nextNode.name })
+        .catch(() => null);
+    }
+
+    if (!res?.tracks?.length) return;
+    newPlayer.queue.add(res.tracks[0]);
+
+    for (const queued of remainingQueue) {
+      const qRes = queued.uri
+        ? await kazagumo.search(queued.uri, { requester: queued.requester, nodeName: nextNode.name }).catch(() => null)
+        : null;
+      if (qRes?.tracks?.length) {
+        newPlayer.queue.add(qRes.tracks[0]);
+      } else if (queued.title) {
+        const fallbackRes = await kazagumo
+          .search(queued.title, { requester: queued.requester, engine: 'youtube_music', nodeName: nextNode.name })
+          .catch(() => null);
+        if (fallbackRes?.tracks?.length) newPlayer.queue.add(fallbackRes.tracks[0]);
+      }
+    }
+
+    newPlayer.suppressFirst = true;
+    await newPlayer.play();
+
+    const channel = client.channels.cache.get(textId);
+    if (channel) {
+      channel
+        .send(`🔄 Node **${failedNodeName}** gặp sự cố (${reasonLabel}), đã tự động chuyển sang node mượt hơn (**${nextNode.name}**) để phát tiếp!`)
+        .catch(() => {});
+    }
+  } catch (err) {
+    console.error('Lỗi auto-failover:', err.message);
+  }
+}
+
+kazagumo.on('playerException', (player, data) => {
+  console.error(`Lavalink playerException [${player.shoukaku?.node?.name}]:`, data?.exception?.message || data);
+  failoverPlayerTrack(player, data?.exception?.message || 'Track exception');
+});
+
+kazagumo.on('playerStuck', (player, data) => {
+  console.warn(`Lavalink playerStuck [${player.shoukaku?.node?.name}]: threshold ${data?.thresholdMs}ms`);
+  failoverPlayerTrack(player, `Track stuck ${data?.thresholdMs || ''}ms`);
 });
 
 kazagumo.on('playerEmpty', (player) => {
@@ -300,16 +446,21 @@ async function playTTS(guildId, voiceChannelId, textChannelId, text, audioUrl = 
     if (!mp3Url) return;
 
     let player = kazagumo.players.get(guildId);
+    const nodeName = player?.shoukaku?.node?.name || getRankedNodes('http')[0]?.name;
+    if (!nodeName) return;
+
     if (!player) {
       player = await kazagumo.createPlayer({
         guildId,
         textId: textChannelId,
         voiceId: voiceChannelId,
         deaf: true,
+        volume: 100,
+        nodeName,
       });
     }
 
-    const res = await kazagumo.search(mp3Url, { nodeName: 'millohost-v4' });
+    const res = await kazagumo.search(mp3Url, { nodeName });
     if (!res || !res.tracks.length) return;
 
     player.queue.clear();
@@ -347,13 +498,13 @@ client.on(Events.InteractionCreate, async (interaction) => {
     if (interaction.customId === 'clear_queue') {
       if (botConfig.allowedUsers.length > 0 && !isOwner(interaction.user)) {
         if (!botConfig.allowedUsers.includes(interaction.user.id)) {
-          await interaction.reply({ content: '❌ Bạn không có quyền sử dụng bot này.', ephemeral: true });
+          await interaction.reply({ content: '❌ Bạn không có quyền sử dụng bot này.', flags: MessageFlags.Ephemeral });
           return;
         }
       }
       const player = kazagumo.players.get(interaction.guildId);
       if (!player || player.queue.length === 0) {
-        await interaction.reply({ content: 'ℹ️ Hàng đợi hiện đang trống.', ephemeral: true });
+        await interaction.reply({ content: 'ℹ️ Hàng đợi hiện đang trống.', flags: MessageFlags.Ephemeral });
         return;
       }
       const count = player.queue.length;
@@ -370,7 +521,7 @@ client.on(Events.InteractionCreate, async (interaction) => {
 
   const t0 = Date.now();
   try {
-    await interaction.deferReply({ ephemeral: commandName === 'config' });
+    await interaction.deferReply({ flags: commandName === 'config' ? MessageFlags.Ephemeral : undefined });
     lastInteraction = `${new Date().toLocaleTimeString('vi-VN')} - deferReply OK in ${Date.now() - t0}ms (${commandName})`;
     console.log(lastInteraction);
   } catch (err) {
@@ -546,51 +697,112 @@ client.on(Events.InteractionCreate, async (interaction) => {
           return;
         }
 
-        let searchQuery = question;
-        let searchOptions = { requester: interaction.user };
-
-        if (source === 'soundcloud') {
-          if (!question.includes('soundcloud.com')) {
-            searchOptions.engine = 'soundcloud';
-            searchOptions.nodeName = 'millohost-v4';
-          }
-        } else if (source === 'spotify') {
-          if (!question.includes('spotify.com')) {
-            searchOptions.engine = 'spotify';
-            searchOptions.nodeName = 'millohost-v4';
-          }
-        } else {
-          if (!question.includes('youtube.com') && !question.includes('youtu.be')) {
-            searchOptions.engine = 'youtube';
-          }
-        }
-
-        try {
-          let res = await kazagumo.search(searchQuery, searchOptions);
-
-          if ((!res || !res.tracks.length) && source === 'soundcloud') {
-            const variations = [
-              searchQuery.replace(/[()–—\-_]/g, ' ').replace(/\s+/g, ' ').trim(),
-              searchQuery.replace(/\([^)]*\)/g, '').replace(/\[[^\]]*\]/g, '').replace(/[()–—\-_]/g, ' ').replace(/\s+/g, ' ').trim(),
-              searchQuery.replace(/[()–—\-_]/g, ' ').replace(/\s+/g, ' ').trim().split(/\s+/).slice(0, 5).join(' ')
-            ];
-            for (const v of variations) {
-              if (v && v !== searchQuery) {
-                res = await kazagumo.search(v, {
-                  requester: interaction.user,
-                  engine: 'soundcloud',
-                  nodeName: 'millohost-v4',
-                });
-                if (res && res.tracks.length) break;
-              }
+        const searchAcrossNodes = async (q, candidateNodes, extraOptions = {}) => {
+          for (const node of candidateNodes) {
+            if (!node) continue;
+            const result = await kazagumo
+              .search(q, { requester: interaction.user, nodeName: node.name, ...extraOptions })
+              .catch(() => null);
+            if (result?.tracks?.length) {
+              return { res: result, nodeName: node.name };
             }
           }
+          return { res: null, nodeName: null };
+        };
 
-          if ((!res || !res.tracks.length) && source === 'spotify' && !question.includes('spotify.com')) {
-            res = await kazagumo.search(searchQuery, {
-              requester: interaction.user,
-              engine: 'youtube',
-            });
+        try {
+          const existingPlayer = kazagumo.players.get(interaction.guildId);
+          const activeNode =
+            existingPlayer?.shoukaku?.node?.state === Constants.State.CONNECTED
+              ? existingPlayer.shoukaku.node
+              : null;
+
+          let res = null;
+          let usedNodeName = activeNode?.name || null;
+
+          if (source === 'soundcloud') {
+            const isUrl = question.includes('soundcloud.com');
+            const scNodes = activeNode
+              ? (NODE_META[activeNode.name]?.capabilities.has('soundcloud') ? [activeNode] : [])
+              : getRankedNodes('soundcloud');
+
+            if (scNodes.length) {
+              const first = await searchAcrossNodes(question, scNodes, isUrl ? {} : { engine: 'soundcloud' });
+              res = first.res;
+              usedNodeName = first.nodeName || usedNodeName;
+
+              if ((!res || !res.tracks.length) && !isUrl) {
+                const variations = [
+                  question.replace(/[()–—\-_]/g, ' ').replace(/\s+/g, ' ').trim(),
+                  question.replace(/\([^)]*\)/g, '').replace(/\[[^\]]*\]/g, '').replace(/[()–—\-_]/g, ' ').replace(/\s+/g, ' ').trim(),
+                  question.replace(/[()–—\-_]/g, ' ').replace(/\s+/g, ' ').trim().split(/\s+/).slice(0, 5).join(' '),
+                ];
+                for (const v of variations) {
+                  if (v && v !== question) {
+                    const attempt = await searchAcrossNodes(v, scNodes, { engine: 'soundcloud' });
+                    if (attempt.res?.tracks?.length) {
+                      res = attempt.res;
+                      usedNodeName = attempt.nodeName || usedNodeName;
+                      break;
+                    }
+                  }
+                }
+              }
+            }
+
+            if ((!res || !res.tracks.length) && !isUrl) {
+              const fallbackNodes = activeNode ? [activeNode] : getRankedNodes('youtube_music');
+              const fb = await searchAcrossNodes(question, fallbackNodes, { engine: 'youtube_music' });
+              if (fb.res?.tracks?.length) {
+                res = fb.res;
+                usedNodeName = fb.nodeName || usedNodeName;
+              }
+            }
+          } else if (source === 'spotify') {
+            if (question.includes('spotify.com')) {
+              const spNodes =
+                activeNode && NODE_META[activeNode.name]?.capabilities.has('spotify')
+                  ? [activeNode]
+                  : getRankedNodes('spotify');
+              const spRes = await searchAcrossNodes(question, spNodes);
+              res = spRes.res;
+              usedNodeName = spRes.nodeName || usedNodeName;
+            } else {
+              // Prefer Official Studio Audio on the lowest-load node for maximum smoothness
+              const ytmNodes = activeNode ? [activeNode] : getRankedNodes('youtube_music');
+              const ytmRes = await searchAcrossNodes(question, ytmNodes, { engine: 'youtube_music' });
+              res = ytmRes.res;
+              usedNodeName = ytmRes.nodeName || usedNodeName;
+
+              if (!res || !res.tracks.length) {
+                const spNodes =
+                  activeNode && NODE_META[activeNode.name]?.capabilities.has('spotify')
+                    ? [activeNode]
+                    : getRankedNodes('spotify');
+                const spRes = await searchAcrossNodes(question, spNodes, { source: 'spsearch:' });
+                if (spRes.res?.tracks?.length) {
+                  res = spRes.res;
+                  usedNodeName = spRes.nodeName || usedNodeName;
+                }
+              }
+            }
+          } else {
+            const isUrl = question.includes('youtube.com') || question.includes('youtu.be');
+            const ytNodes = activeNode ? [activeNode] : getRankedNodes('youtube_music');
+            if (isUrl) {
+              const urlRes = await searchAcrossNodes(question, ytNodes);
+              res = urlRes.res;
+              usedNodeName = urlRes.nodeName || usedNodeName;
+            } else {
+              const ytmRes = await searchAcrossNodes(question, ytNodes, { engine: 'youtube_music' });
+              res = ytmRes.res;
+              usedNodeName = ytmRes.nodeName || usedNodeName;
+              if (!res || !res.tracks.length) {
+                const ytFallback = await searchAcrossNodes(question, ytNodes, { engine: 'youtube' });
+                res = ytFallback.res;
+                usedNodeName = ytFallback.nodeName || usedNodeName;
+              }
+            }
           }
 
           if (!res || !res.tracks.length) {
@@ -598,13 +810,15 @@ client.on(Events.InteractionCreate, async (interaction) => {
             return;
           }
 
-          let player = kazagumo.players.get(interaction.guildId);
+          let player = existingPlayer;
           if (!player) {
             player = await kazagumo.createPlayer({
               guildId: interaction.guildId,
               textId: interaction.channelId,
               voiceId: memberVoiceChannel.id,
               deaf: true,
+              volume: 100,
+              nodeName: usedNodeName || getRankedNodes('youtube_music')[0]?.name,
             });
           }
 
@@ -637,14 +851,15 @@ client.on(Events.InteractionCreate, async (interaction) => {
           }
 
           const song = res.tracks[0];
+          const activeNodeLabel = player.shoukaku?.node?.name || usedNodeName || 'auto';
           if (wasPlaying) {
             await interaction.editReply({
-              content: `📋 **Đã thêm vào hàng đợi (Vị trí #${player.queue.length}):** [${song.title}](${song.uri})\n🔊 Kênh thoại: **${memberVoiceChannel.name}**\n📡 Nguồn: **${source.toUpperCase()}**`,
+              content: `📋 **Đã thêm vào hàng đợi (Vị trí #${player.queue.length}):** [${song.title}](${song.uri})\n🔊 Kênh thoại: **${memberVoiceChannel.name}**\n📡 Nguồn: **${source.toUpperCase()}** | 🖥️ Node: **${activeNodeLabel}**`,
               components: [clearRow],
             });
           } else {
             await interaction.editReply({
-              content: `▶️ **Đang phát:** [${song.title}](${song.uri})\n🔊 Kênh thoại: **${memberVoiceChannel.name}**\n📡 Nguồn: **${source.toUpperCase()}**`,
+              content: `▶️ **Đang phát:** [${song.title}](${song.uri})\n🔊 Kênh thoại: **${memberVoiceChannel.name}**\n📡 Nguồn: **${source.toUpperCase()}** | 🖥️ Node: **${activeNodeLabel}**`,
               components: [clearRow],
             });
           }
