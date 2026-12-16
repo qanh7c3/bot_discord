@@ -185,7 +185,7 @@ function getRankedNodes(capability = null, excludeNames = []) {
 
 const kazagumo = new Kazagumo(
   {
-    defaultSearchEngine: 'youtube_music',
+    defaultSearchEngine: 'youtube',
     send: (guildId, payload) => {
       const guild = client.guilds.cache.get(guildId);
       if (guild) guild.shard.send(payload);
@@ -195,7 +195,7 @@ const kazagumo = new Kazagumo(
   Nodes,
   {
     nodeResolver: (nodes) =>
-      getRankedNodes('youtube_music')[0] || [...nodes.values()].find((n) => n.state === Constants.State.CONNECTED),
+      getRankedNodes('youtube')[0] || [...nodes.values()].find((n) => n.state === Constants.State.CONNECTED),
     moveOnDisconnect: true,
     resume: false,
     reconnectTries: 8,
@@ -324,7 +324,7 @@ function recordPlayedTrack(player, track) {
 async function findAutoplayTrack(player, mode) {
   const history = player.data.get('playedHistory') instanceof Set ? player.data.get('playedHistory') : new Set();
   const lastTrack = player.data.get('lastMusicTrack');
-  const nodeName = player.shoukaku?.node?.name || getRankedNodes('youtube_music')[0]?.name;
+  const nodeName = player.shoukaku?.node?.name || getRankedNodes('youtube')[0]?.name;
   if (!nodeName) return null;
 
   const pickUnplayed = (tracks = []) => {
@@ -354,7 +354,7 @@ async function findAutoplayTrack(player, mode) {
 
     if (lastTrack.author && !/unknown/i.test(lastTrack.author)) {
       const artistRes = await kazagumo
-        .search(lastTrack.author, { requester: lastTrack.requester, engine: 'youtube_music', nodeName })
+        .search(lastTrack.author, { requester: lastTrack.requester, engine: 'youtube', nodeName })
         .catch(() => null);
       const picked = pickUnplayed(artistRes?.tracks);
       if (picked) {
@@ -366,7 +366,7 @@ async function findAutoplayTrack(player, mode) {
   const shuffled = [...AUTOPLAY_POOL].sort(() => Math.random() - 0.5).slice(0, 2);
   for (const query of shuffled) {
     const res = await kazagumo
-      .search(query, { requester: lastTrack?.requester, engine: 'youtube_music', nodeName })
+      .search(query, { requester: lastTrack?.requester, engine: 'youtube', nodeName })
       .catch(() => null);
     const picked = pickUnplayed(res?.tracks);
     if (picked) {
@@ -386,7 +386,7 @@ async function failoverPlayerTrack(player, reasonLabel) {
   if (player.data.get('failoverRetried') === trackKey) return;
 
   const failedNodeName = player.shoukaku?.node?.name;
-  const nextNode = getRankedNodes('youtube_music', failedNodeName ? [failedNodeName] : [])[0];
+  const nextNode = getRankedNodes('youtube', failedNodeName ? [failedNodeName] : [])[0];
   if (!nextNode) return;
 
   const { guildId, voiceId, textId, loop } = player;
@@ -423,7 +423,7 @@ async function failoverPlayerTrack(player, reasonLabel) {
       : null;
     if (!res?.tracks?.length && track.title) {
       res = await kazagumo
-        .search(track.title, { requester: track.requester, engine: 'youtube_music', nodeName: nextNode.name })
+        .search(track.title, { requester: track.requester, engine: 'youtube', nodeName: nextNode.name })
         .catch(() => null);
     }
 
@@ -438,7 +438,7 @@ async function failoverPlayerTrack(player, reasonLabel) {
         newPlayer.queue.add(qRes.tracks[0]);
       } else if (queued.title) {
         const fallbackRes = await kazagumo
-          .search(queued.title, { requester: queued.requester, engine: 'youtube_music', nodeName: nextNode.name })
+          .search(queued.title, { requester: queued.requester, engine: 'youtube', nodeName: nextNode.name })
           .catch(() => null);
         if (fallbackRes?.tracks?.length) newPlayer.queue.add(fallbackRes.tracks[0]);
       }
@@ -1071,8 +1071,8 @@ client.on(Events.InteractionCreate, async (interaction) => {
             }
 
             if ((!res || !res.tracks.length) && !isUrl) {
-              const fallbackNodes = activeNode ? [activeNode] : getRankedNodes('youtube_music');
-              const fb = await searchAcrossNodes(question, fallbackNodes, { engine: 'youtube_music' });
+              const fallbackNodes = activeNode ? [activeNode] : getRankedNodes('youtube');
+              const fb = await searchAcrossNodes(question, fallbackNodes, { engine: 'youtube' });
               if (fb.res?.tracks?.length) {
                 res = fb.res;
                 usedNodeName = fb.nodeName || usedNodeName;
@@ -1088,40 +1088,34 @@ client.on(Events.InteractionCreate, async (interaction) => {
               res = spRes.res;
               usedNodeName = spRes.nodeName || usedNodeName;
             } else {
-              // Prefer Official Studio Audio on the lowest-load node for maximum smoothness
-              const ytmNodes = activeNode ? [activeNode] : getRankedNodes('youtube_music');
-              const ytmRes = await searchAcrossNodes(question, ytmNodes, { engine: 'youtube_music' });
-              res = ytmRes.res;
-              usedNodeName = ytmRes.nodeName || usedNodeName;
+              const spNodes =
+                activeNode && NODE_META[activeNode.name]?.capabilities.has('spotify')
+                  ? [activeNode]
+                  : getRankedNodes('spotify');
+              const spRes = await searchAcrossNodes(question, spNodes, { source: 'spsearch:' });
+              res = spRes.res;
+              usedNodeName = spRes.nodeName || usedNodeName;
 
               if (!res || !res.tracks.length) {
-                const spNodes =
-                  activeNode && NODE_META[activeNode.name]?.capabilities.has('spotify')
-                    ? [activeNode]
-                    : getRankedNodes('spotify');
-                const spRes = await searchAcrossNodes(question, spNodes, { source: 'spsearch:' });
-                if (spRes.res?.tracks?.length) {
-                  res = spRes.res;
-                  usedNodeName = spRes.nodeName || usedNodeName;
+                const ytNodes = activeNode ? [activeNode] : getRankedNodes('youtube');
+                const ytFallback = await searchAcrossNodes(question, ytNodes, { engine: 'youtube' });
+                if (ytFallback.res?.tracks?.length) {
+                  res = ytFallback.res;
+                  usedNodeName = ytFallback.nodeName || usedNodeName;
                 }
               }
             }
           } else {
             const isUrl = question.includes('youtube.com') || question.includes('youtu.be');
-            const ytNodes = activeNode ? [activeNode] : getRankedNodes('youtube_music');
+            const ytNodes = activeNode ? [activeNode] : getRankedNodes('youtube');
             if (isUrl) {
               const urlRes = await searchAcrossNodes(question, ytNodes);
               res = urlRes.res;
               usedNodeName = urlRes.nodeName || usedNodeName;
             } else {
-              const ytmRes = await searchAcrossNodes(question, ytNodes, { engine: 'youtube_music' });
-              res = ytmRes.res;
-              usedNodeName = ytmRes.nodeName || usedNodeName;
-              if (!res || !res.tracks.length) {
-                const ytFallback = await searchAcrossNodes(question, ytNodes, { engine: 'youtube' });
-                res = ytFallback.res;
-                usedNodeName = ytFallback.nodeName || usedNodeName;
-              }
+              const ytRes = await searchAcrossNodes(question, ytNodes, { engine: 'youtube' });
+              res = ytRes.res;
+              usedNodeName = ytRes.nodeName || usedNodeName;
             }
           }
 
@@ -1138,7 +1132,7 @@ client.on(Events.InteractionCreate, async (interaction) => {
               voiceId: memberVoiceChannel.id,
               deaf: true,
               volume: 100,
-              nodeName: usedNodeName || getRankedNodes('youtube_music')[0]?.name,
+              nodeName: usedNodeName || getRankedNodes('youtube')[0]?.name,
             });
           }
 
