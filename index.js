@@ -222,6 +222,170 @@ kazagumo.shoukaku.on('error', (name, error) => {
   console.error(`Lỗi Lavalink Node [${name}]:`, error.message);
 });
 
+const AUTOPLAY_POOL = [
+  'nhạc trẻ Việt Nam hay nhất official audio',
+  'V-Pop ballad chill official audio',
+  'nhạc indie Việt Nam chill',
+  'rap Việt chill hay nhất',
+  'US UK pop hits official audio',
+  'lofi chill beats study music',
+  'nhạc acoustic Việt Nam nhẹ nhàng',
+];
+
+function formatDuration(ms) {
+  const totalSec = Math.max(0, Math.floor((ms || 0) / 1000));
+  const h = Math.floor(totalSec / 3600);
+  const m = Math.floor((totalSec % 3600) / 60);
+  const s = totalSec % 60;
+  if (h > 0) {
+    return `${h}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+  }
+  return `${m}:${String(s).padStart(2, '0')}`;
+}
+
+function buildMusicControls(player) {
+  const isPaused = !!player?.paused;
+  const isTrackLoop = player?.loop === 'track';
+  const autoplayMode = player?.data?.get('autoplayMode') || 'off';
+
+  const row1 = new ActionRowBuilder().addComponents(
+    new ButtonBuilder()
+      .setCustomId('music_seek_back')
+      .setLabel('-15s')
+      .setStyle(ButtonStyle.Secondary)
+      .setEmoji('⏪'),
+    new ButtonBuilder()
+      .setCustomId('music_pause')
+      .setLabel(isPaused ? 'Tiếp tục' : 'Tạm dừng')
+      .setStyle(isPaused ? ButtonStyle.Success : ButtonStyle.Primary)
+      .setEmoji(isPaused ? '▶️' : '⏸️'),
+    new ButtonBuilder()
+      .setCustomId('music_seek_fwd')
+      .setLabel('+15s')
+      .setStyle(ButtonStyle.Secondary)
+      .setEmoji('⏩'),
+    new ButtonBuilder()
+      .setCustomId('music_skip')
+      .setLabel('Qua bài')
+      .setStyle(ButtonStyle.Primary)
+      .setEmoji('⏭️'),
+    new ButtonBuilder()
+      .setCustomId('music_loop')
+      .setLabel(isTrackLoop ? 'Lặp bài: Bật' : 'Lặp: Tắt')
+      .setStyle(isTrackLoop ? ButtonStyle.Success : ButtonStyle.Secondary)
+      .setEmoji(isTrackLoop ? '🔂' : '🔁')
+  );
+
+  let autoplayLabel = 'Tự phát: Tắt';
+  let autoplayStyle = ButtonStyle.Secondary;
+  let autoplayEmoji = '📻';
+  if (autoplayMode === 'similar') {
+    autoplayLabel = 'Tự phát: Tương tự';
+    autoplayStyle = ButtonStyle.Success;
+  } else if (autoplayMode === 'random') {
+    autoplayLabel = 'Tự phát: Ngẫu nhiên';
+    autoplayStyle = ButtonStyle.Primary;
+    autoplayEmoji = '🎲';
+  }
+
+  const row2 = new ActionRowBuilder().addComponents(
+    new ButtonBuilder()
+      .setCustomId('music_autoplay')
+      .setLabel(autoplayLabel)
+      .setStyle(autoplayStyle)
+      .setEmoji(autoplayEmoji),
+    new ButtonBuilder()
+      .setCustomId('clear_queue')
+      .setLabel('Xóa hàng đợi')
+      .setStyle(ButtonStyle.Danger)
+      .setEmoji('🗑️'),
+    new ButtonBuilder()
+      .setCustomId('music_stop')
+      .setLabel('Dừng & Thoát')
+      .setStyle(ButtonStyle.Danger)
+      .setEmoji('⏹️')
+  );
+
+  return [row1, row2];
+}
+
+function recordPlayedTrack(player, track) {
+  if (!player || !track || player.data.get('isTTS')) return;
+  let history = player.data.get('playedHistory');
+  if (!(history instanceof Set)) {
+    history = new Set();
+    player.data.set('playedHistory', history);
+  }
+  if (track.identifier) history.add(track.identifier);
+  if (track.title) history.add(track.title.trim().toLowerCase());
+  while (history.size > 80) {
+    const oldest = history.values().next().value;
+    history.delete(oldest);
+  }
+  player.data.set('lastMusicTrack', {
+    identifier: track.identifier,
+    title: track.title,
+    author: track.author,
+    uri: track.uri,
+    requester: track.requester,
+  });
+}
+
+async function findAutoplayTrack(player, mode) {
+  const history = player.data.get('playedHistory') instanceof Set ? player.data.get('playedHistory') : new Set();
+  const lastTrack = player.data.get('lastMusicTrack');
+  const nodeName = player.shoukaku?.node?.name || getRankedNodes('youtube_music')[0]?.name;
+  if (!nodeName) return null;
+
+  const pickUnplayed = (tracks = []) => {
+    const candidates = tracks.filter((t) => {
+      if (!t || t.isStream) return false;
+      if (t.length && (t.length < 45000 || t.length > 720000)) return false;
+      const normTitle = (t.title || '').trim().toLowerCase();
+      return !history.has(t.identifier) && (!normTitle || !history.has(normTitle));
+    });
+    if (!candidates.length) return null;
+    const topPool = candidates.slice(0, Math.min(5, candidates.length));
+    return topPool[Math.floor(Math.random() * topPool.length)];
+  };
+
+  if (mode === 'similar' && lastTrack) {
+    if (/^[a-zA-Z0-9_-]{11}$/.test(lastTrack.identifier || '')) {
+      const mixUrl = `https://www.youtube.com/watch?v=${lastTrack.identifier}&list=RD${lastTrack.identifier}`;
+      const mixRes = await kazagumo
+        .search(mixUrl, { requester: lastTrack.requester, nodeName })
+        .catch(() => null);
+      const picked = pickUnplayed(mixRes?.tracks);
+      if (picked) {
+        return { track: picked, reason: 'Gợi ý tương tự (YouTube Mix)' };
+      }
+    }
+
+    if (lastTrack.author && !/unknown/i.test(lastTrack.author)) {
+      const artistRes = await kazagumo
+        .search(lastTrack.author, { requester: lastTrack.requester, engine: 'youtube_music', nodeName })
+        .catch(() => null);
+      const picked = pickUnplayed(artistRes?.tracks);
+      if (picked) {
+        return { track: picked, reason: `Cùng nghệ sĩ (${lastTrack.author})` };
+      }
+    }
+  }
+
+  const shuffled = [...AUTOPLAY_POOL].sort(() => Math.random() - 0.5).slice(0, 2);
+  for (const query of shuffled) {
+    const res = await kazagumo
+      .search(query, { requester: lastTrack?.requester, engine: 'youtube_music', nodeName })
+      .catch(() => null);
+    const picked = pickUnplayed(res?.tracks);
+    if (picked) {
+      return { track: picked, reason: mode === 'similar' ? 'Gợi ý mở rộng' : 'Khám phá ngẫu nhiên' };
+    }
+  }
+
+  return null;
+}
+
 async function failoverPlayerTrack(player, reasonLabel) {
   if (!player) return;
   const track = player.queue.current;
@@ -234,7 +398,10 @@ async function failoverPlayerTrack(player, reasonLabel) {
   const nextNode = getRankedNodes('youtube_music', failedNodeName ? [failedNodeName] : [])[0];
   if (!nextNode) return;
 
-  const { guildId, voiceId, textId } = player;
+  const { guildId, voiceId, textId, loop } = player;
+  const autoplayMode = player.data.get('autoplayMode') || 'off';
+  const playedHistory = player.data.get('playedHistory');
+  const lastMusicTrack = player.data.get('lastMusicTrack');
   const remainingQueue = [...player.queue];
 
   try {
@@ -248,6 +415,10 @@ async function failoverPlayerTrack(player, reasonLabel) {
       nodeName: nextNode.name,
     });
     newPlayer.data.set('failoverRetried', trackKey);
+    if (loop && loop !== 'none') newPlayer.setLoop(loop);
+    newPlayer.data.set('autoplayMode', autoplayMode);
+    if (playedHistory instanceof Set) newPlayer.data.set('playedHistory', playedHistory);
+    if (lastMusicTrack) newPlayer.data.set('lastMusicTrack', lastMusicTrack);
 
     let res = track.uri
       ? await kazagumo.search(track.uri, { requester: track.requester, nodeName: nextNode.name }).catch(() => null)
@@ -299,31 +470,58 @@ kazagumo.on('playerStuck', (player, data) => {
   failoverPlayerTrack(player, `Track stuck ${data?.thresholdMs || ''}ms`);
 });
 
-kazagumo.on('playerEmpty', (player) => {
+kazagumo.on('playerEmpty', async (player) => {
+  if (player.data.get('handlingEmpty')) return;
+  player.data.set('handlingEmpty', true);
+
+  try {
+    const autoplayMode = player.data.get('autoplayMode') || 'off';
+    if (!player.data.get('isTTS') && (autoplayMode === 'similar' || autoplayMode === 'random')) {
+      const picked = await findAutoplayTrack(player, autoplayMode);
+      if (picked?.track && player.state !== 3 && player.voiceId && player.queue.length === 0) {
+        player.queue.add(picked.track);
+        player.data.set('autoplayAnnouncement', picked.reason);
+        await player.play();
+        return;
+      }
+    }
+  } catch (err) {
+    console.error('Lỗi Autoplay:', err.message);
+  } finally {
+    player.data.set('handlingEmpty', false);
+  }
+
   setTimeout(() => {
-    if (!player.playing && !player.queue.current && !player.queue.length) {
+    if (!player.playing && !player.paused && !player.queue.current && !player.queue.length) {
       player.destroy();
     }
   }, 2500);
 });
 
 kazagumo.on('playerStart', (player, track) => {
+  recordPlayedTrack(player, track);
   if (player.suppressFirst) {
     player.suppressFirst = false;
+    player.data.set('lastAnnouncedTrackId', track.identifier);
     return;
   }
+  if (player.loop === 'track' && player.data.get('lastAnnouncedTrackId') === track.identifier) {
+    return;
+  }
+  player.data.set('lastAnnouncedTrackId', track.identifier);
+
+  const autoplayReason = player.data.get('autoplayAnnouncement');
+  if (autoplayReason) player.data.delete('autoplayAnnouncement');
+
   const channel = client.channels.cache.get(player.textId);
   if (channel) {
-    const row = new ActionRowBuilder().addComponents(
-      new ButtonBuilder()
-        .setCustomId('clear_queue')
-        .setLabel('Xóa hàng đợi')
-        .setStyle(ButtonStyle.Danger)
-        .setEmoji('🗑️')
-    );
+    const activeNodeLabel = player.shoukaku?.node?.name || 'auto';
+    const header = autoplayReason
+      ? `📻 **Tự động phát tiếp (${autoplayReason}):**`
+      : '▶️ **Đang phát tiếp theo:**';
     channel.send({
-      content: `▶️ **Đang phát tiếp theo:** [${track.title}](${track.uri})\n📋 Còn lại: **${player.queue.length} bài** trong hàng đợi`,
-      components: [row],
+      content: `${header} [${track.title}](${track.uri}) \`[${formatDuration(track.length)}]\`\n📋 Còn lại: **${player.queue.length} bài** trong hàng đợi | 🖥️ Node: **${activeNodeLabel}**`,
+      components: buildMusicControls(player),
     }).catch(() => {});
   }
 });
@@ -463,6 +661,7 @@ async function playTTS(guildId, voiceChannelId, textChannelId, text, audioUrl = 
     const res = await kazagumo.search(mp3Url, { nodeName });
     if (!res || !res.tracks.length) return;
 
+    player.data.set('isTTS', true);
     player.queue.clear();
     player.queue.add(res.tracks[0]);
     player.suppressFirst = true;
@@ -495,21 +694,130 @@ client.once(Events.ClientReady, async (readyClient) => {
 
 client.on(Events.InteractionCreate, async (interaction) => {
   if (interaction.isButton()) {
-    if (interaction.customId === 'clear_queue') {
-      if (botConfig.allowedUsers.length > 0 && !isOwner(interaction.user)) {
-        if (!botConfig.allowedUsers.includes(interaction.user.id)) {
-          await interaction.reply({ content: '❌ Bạn không có quyền sử dụng bot này.', flags: MessageFlags.Ephemeral });
-          return;
-        }
+    const musicButtons = new Set([
+      'music_pause',
+      'music_skip',
+      'music_seek_back',
+      'music_seek_fwd',
+      'music_loop',
+      'music_autoplay',
+      'clear_queue',
+      'music_stop',
+    ]);
+    if (!musicButtons.has(interaction.customId)) return;
+
+    if (botConfig.allowedUsers.length > 0 && !isOwner(interaction.user)) {
+      if (!botConfig.allowedUsers.includes(interaction.user.id)) {
+        await interaction.reply({ content: '❌ Bạn không có quyền sử dụng bot này.', flags: MessageFlags.Ephemeral });
+        return;
       }
-      const player = kazagumo.players.get(interaction.guildId);
-      if (!player || player.queue.length === 0) {
+    }
+
+    const player = kazagumo.players.get(interaction.guildId);
+    if (!player) {
+      await interaction.reply({ content: 'ℹ️ Hiện tại bot không phát nhạc trong server này.', flags: MessageFlags.Ephemeral });
+      return;
+    }
+
+    if (interaction.customId === 'music_stop') {
+      player.destroy();
+      await interaction.reply(`⏹️ <@${interaction.user.id}> đã dừng phát, xóa sạch hàng đợi và rời khỏi kênh thoại.`);
+      return;
+    }
+
+    if (interaction.customId === 'clear_queue') {
+      if (player.queue.length === 0) {
         await interaction.reply({ content: 'ℹ️ Hàng đợi hiện đang trống.', flags: MessageFlags.Ephemeral });
         return;
       }
       const count = player.queue.length;
       player.queue.clear();
       await interaction.reply(`🗑️ <@${interaction.user.id}> đã xóa sạch **${count} bài** trong hàng đợi. (Bài đang phát vẫn tiếp tục)`);
+      return;
+    }
+
+    if (!player.queue.current) {
+      await interaction.reply({ content: 'ℹ️ Hiện không có bài hát nào đang phát.', flags: MessageFlags.Ephemeral });
+      return;
+    }
+
+    if (interaction.customId === 'music_pause') {
+      const nextPaused = !player.paused;
+      player.pause(nextPaused);
+      await interaction.update({ components: buildMusicControls(player) });
+      await interaction.followUp({
+        content: nextPaused
+          ? '⏸️ Đã **tạm dừng** phát nhạc (bot vẫn giữ kết nối trong kênh thoại).'
+          : '▶️ Đã **tiếp tục** phát nhạc!',
+        flags: MessageFlags.Ephemeral,
+      });
+      return;
+    }
+
+    if (interaction.customId === 'music_seek_back' || interaction.customId === 'music_seek_fwd') {
+      const current = player.queue.current;
+      if (!current.isSeekable) {
+        await interaction.reply({ content: '⚠️ Bài/luồng âm thanh này không hỗ trợ tua.', flags: MessageFlags.Ephemeral });
+        return;
+      }
+      const delta = interaction.customId === 'music_seek_fwd' ? 15000 : -15000;
+      const duration = current.length || 0;
+      const currentPos = player.position || 0;
+      const targetMs = duration > 0
+        ? Math.max(0, Math.min(currentPos + delta, Math.max(0, duration - 1000)))
+        : Math.max(0, currentPos + delta);
+      await player.seek(targetMs);
+      await interaction.reply({
+        content: `${delta > 0 ? '⏩ Đã tua tới 15s' : '⏪ Đã tua lùi 15s'} → **${formatDuration(targetMs)} / ${formatDuration(duration)}**`,
+        flags: MessageFlags.Ephemeral,
+      });
+      return;
+    }
+
+    if (interaction.customId === 'music_skip') {
+      const skippedTitle = player.queue.current?.title || 'bài hiện tại';
+      const hasNext = player.queue.length > 0;
+      const autoplayOn = (player.data.get('autoplayMode') || 'off') !== 'off';
+      if (player.loop === 'track') {
+        player.setLoop('none');
+      }
+      if (player.paused) {
+        player.pause(false);
+      }
+      player.skip();
+      await interaction.update({ components: buildMusicControls(player) });
+      await interaction.followUp({
+        content: hasNext || autoplayOn
+          ? `⏭️ <@${interaction.user.id}> đã chuyển qua bài tiếp theo (bỏ qua *${skippedTitle}*).`
+          : `⏭️ <@${interaction.user.id}> đã bỏ qua *${skippedTitle}*. Hàng đợi hiện đã hết.`,
+      });
+      return;
+    }
+
+    if (interaction.customId === 'music_loop') {
+      const nextLoop = player.loop === 'track' ? 'none' : 'track';
+      player.setLoop(nextLoop);
+      await interaction.update({ components: buildMusicControls(player) });
+      await interaction.followUp({
+        content: nextLoop === 'track'
+          ? '🔂 Đã **BẬT** phát lại bài hiện tại liên tục đến khi dừng hoặc bấm chuyển bài.'
+          : '🔁 Đã **TẮT** chế độ lặp lại bài.',
+        flags: MessageFlags.Ephemeral,
+      });
+      return;
+    }
+
+    if (interaction.customId === 'music_autoplay') {
+      const curMode = player.data.get('autoplayMode') || 'off';
+      const nextMode = curMode === 'off' ? 'similar' : curMode === 'similar' ? 'random' : 'off';
+      player.data.set('autoplayMode', nextMode);
+      await interaction.update({ components: buildMusicControls(player) });
+      const msgMap = {
+        similar: '📻 Đã bật **Tự phát: Tương tự** — khi hết hàng đợi, bot sẽ tự chọn bài cùng gu/nghệ sĩ để phát tiếp.',
+        random: '🎲 Đã bật **Tự phát: Ngẫu nhiên** — khi hết hàng đợi, bot sẽ tự chọn ngẫu nhiên bài mới từ nhiều thể loại.',
+        off: '📻 Đã **TẮT** chế độ tự phát bài tiếp theo.',
+      };
+      await interaction.followUp({ content: msgMap[nextMode], flags: MessageFlags.Ephemeral });
       return;
     }
     return;
@@ -827,15 +1135,8 @@ client.on(Events.InteractionCreate, async (interaction) => {
             return;
           }
 
-          const clearRow = new ActionRowBuilder().addComponents(
-            new ButtonBuilder()
-              .setCustomId('clear_queue')
-              .setLabel('Xóa hàng đợi')
-              .setStyle(ButtonStyle.Danger)
-              .setEmoji('🗑️')
-          );
-
-          const wasPlaying = player.playing;
+          player.data.set('isTTS', false);
+          const wasPlaying = player.playing || player.paused;
 
           if (res.type === 'PLAYLIST') {
             const availableSlots = 20 - player.queue.length;
@@ -852,15 +1153,16 @@ client.on(Events.InteractionCreate, async (interaction) => {
 
           const song = res.tracks[0];
           const activeNodeLabel = player.shoukaku?.node?.name || usedNodeName || 'auto';
+          const controls = buildMusicControls(player);
           if (wasPlaying) {
             await interaction.editReply({
-              content: `📋 **Đã thêm vào hàng đợi (Vị trí #${player.queue.length}):** [${song.title}](${song.uri})\n🔊 Kênh thoại: **${memberVoiceChannel.name}**\n📡 Nguồn: **${source.toUpperCase()}** | 🖥️ Node: **${activeNodeLabel}**`,
-              components: [clearRow],
+              content: `📋 **Đã thêm vào hàng đợi (Vị trí #${player.queue.length}):** [${song.title}](${song.uri}) \`[${formatDuration(song.length)}]\`\n🔊 Kênh thoại: **${memberVoiceChannel.name}**\n📡 Nguồn: **${source.toUpperCase()}** | 🖥️ Node: **${activeNodeLabel}**`,
+              components: controls,
             });
           } else {
             await interaction.editReply({
-              content: `▶️ **Đang phát:** [${song.title}](${song.uri})\n🔊 Kênh thoại: **${memberVoiceChannel.name}**\n📡 Nguồn: **${source.toUpperCase()}** | 🖥️ Node: **${activeNodeLabel}**`,
-              components: [clearRow],
+              content: `▶️ **Đang phát:** [${song.title}](${song.uri}) \`[${formatDuration(song.length)}]\`\n🔊 Kênh thoại: **${memberVoiceChannel.name}**\n📡 Nguồn: **${source.toUpperCase()}** | 🖥️ Node: **${activeNodeLabel}**`,
+              components: controls,
             });
           }
         } catch (streamErr) {
