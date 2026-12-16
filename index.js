@@ -229,14 +229,56 @@ const AUTOPLAY_POOL = [
 ];
 
 const VI_DIACRITIC_RE = /[àáạảãâầấậẩẫăằắặẳẵèéẹẻẽêềếệểễìíịỉĩòóọỏõôồốộổỗơờớợởỡùúụủũưừứựửữỳýỵỷỹđ]/i;
+const autoDubCache = new Map();
 
-function pickBestTrack(tracks, query) {
-  if (!tracks || !tracks.length) return null;
-  if (VI_DIACRITIC_RE.test(query || '')) {
-    const viTrack = tracks.find((t) => VI_DIACRITIC_RE.test(t.title || ''));
-    if (viTrack) return viTrack;
+async function hasYouTubeAutoDub(videoId) {
+  if (!/^[a-zA-Z0-9_-]{11}$/.test(videoId || '')) return false;
+  if (autoDubCache.has(videoId)) return autoDubCache.get(videoId);
+
+  let isDubbed = false;
+  try {
+    const res = await fetch(`https://www.youtube.com/watch?v=${videoId}`, {
+      headers: {
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+        'Accept-Language': 'vi-VN,vi;q=0.9',
+        Cookie: 'CONSENT=YES+cb.20210328-17-p0.en+FX+667; SOCS=CAESEwgDEgk0ODE3Nzk3MjQaAmVuIAEaBgiA_LyaBg',
+      },
+      signal: AbortSignal.timeout(3000),
+    });
+    if (res.ok) {
+      const html = await res.text();
+      isDubbed = html.includes('"isAutoDubbed":true');
+    }
+  } catch {}
+
+  if (autoDubCache.size >= 200) {
+    const oldest = autoDubCache.keys().next().value;
+    autoDubCache.delete(oldest);
   }
-  return tracks[0];
+  autoDubCache.set(videoId, isDubbed);
+  return isDubbed;
+}
+
+async function pickBestTrack(tracks, query) {
+  if (!tracks || !tracks.length) return { track: null, autoDubWarning: false };
+
+  let ordered = [...tracks];
+  if (VI_DIACRITIC_RE.test(query || '')) {
+    const withVi = ordered.filter((t) => VI_DIACRITIC_RE.test(t.title || ''));
+    const withoutVi = ordered.filter((t) => !VI_DIACRITIC_RE.test(t.title || ''));
+    ordered = [...withVi, ...withoutVi];
+  }
+
+  const limit = Math.min(10, ordered.length);
+  for (let i = 0; i < limit; i++) {
+    const t = ordered[i];
+    const dubbed = await hasYouTubeAutoDub(t.identifier);
+    if (!dubbed) {
+      return { track: t, autoDubWarning: false };
+    }
+  }
+
+  return { track: ordered[0], autoDubWarning: true };
 }
 
 function formatDuration(ms) {
@@ -344,7 +386,7 @@ async function findAutoplayTrack(player, mode) {
   const nodeName = player.shoukaku?.node?.name || getRankedNodes('youtube')[0]?.name;
   if (!nodeName) return null;
 
-  const pickUnplayed = (tracks = []) => {
+  const pickUnplayed = async (tracks = []) => {
     const candidates = tracks.filter((t) => {
       if (!t || t.isStream) return false;
       if (t.length && (t.length < 45000 || t.length > 720000)) return false;
@@ -357,8 +399,15 @@ async function findAutoplayTrack(player, mode) {
       const viCandidates = candidates.filter((t) => VI_DIACRITIC_RE.test(t.title || ''));
       if (viCandidates.length) pool = viCandidates;
     }
-    const topPool = pool.slice(0, Math.min(5, pool.length));
-    return topPool[Math.floor(Math.random() * topPool.length)];
+    const checkList = pool.slice(0, Math.min(5, pool.length));
+    const cleanPool = [];
+    for (const candidate of checkList) {
+      if (!(await hasYouTubeAutoDub(candidate.identifier))) {
+        cleanPool.push(candidate);
+      }
+    }
+    const finalPool = cleanPool.length ? cleanPool : checkList;
+    return finalPool[Math.floor(Math.random() * finalPool.length)];
   };
 
   if (mode === 'similar' && lastTrack) {
@@ -368,7 +417,7 @@ async function findAutoplayTrack(player, mode) {
         kazagumo.search(mixUrl, { requester: lastTrack.requester, nodeName }).catch(() => null),
         new Promise((resolve) => setTimeout(() => resolve(null), 4000)),
       ]);
-      const picked = pickUnplayed(mixRes?.tracks);
+      const picked = await pickUnplayed(mixRes?.tracks);
       if (picked) {
         return { track: picked, reason: 'Gợi ý tương tự (YouTube Mix)' };
       }
@@ -378,7 +427,7 @@ async function findAutoplayTrack(player, mode) {
       const artistRes = await kazagumo
         .search(lastTrack.author, { requester: lastTrack.requester, engine: 'youtube', nodeName })
         .catch(() => null);
-      const picked = pickUnplayed(artistRes?.tracks);
+      const picked = await pickUnplayed(artistRes?.tracks);
       if (picked) {
         return { track: picked, reason: `Cùng nghệ sĩ (${lastTrack.author})` };
       }
@@ -390,7 +439,7 @@ async function findAutoplayTrack(player, mode) {
     const res = await kazagumo
       .search(query, { requester: lastTrack?.requester, engine: 'youtube', nodeName })
       .catch(() => null);
-    const picked = pickUnplayed(res?.tracks);
+    const picked = await pickUnplayed(res?.tracks);
     if (picked) {
       return { track: picked, reason: mode === 'similar' ? 'Gợi ý mở rộng' : 'Khám phá ngẫu nhiên' };
     }
@@ -1148,10 +1197,20 @@ client.on(Events.InteractionCreate, async (interaction) => {
           player.data.set('isTTS', false);
           const wasPlaying = player.playing || player.paused;
           const isDirectUrl = /^https?:\/\//i.test(question.trim());
-          const selectedTrack =
-            res.type === 'PLAYLIST'
-              ? res.tracks[0]
-              : pickBestTrack(res.tracks, isDirectUrl ? '' : question) || res.tracks[0];
+          let selectedTrack = res.tracks[0];
+          let autoDubWarning = false;
+
+          if (res.type !== 'PLAYLIST') {
+            if (isDirectUrl) {
+              autoDubWarning = await hasYouTubeAutoDub(selectedTrack.identifier);
+            } else {
+              const picked = await pickBestTrack(res.tracks, question);
+              if (picked?.track) {
+                selectedTrack = picked.track;
+                autoDubWarning = picked.autoDubWarning;
+              }
+            }
+          }
 
           if (res.type === 'PLAYLIST') {
             const availableSlots = 20 - player.queue.length;
@@ -1169,14 +1228,17 @@ client.on(Events.InteractionCreate, async (interaction) => {
           const song = selectedTrack;
           const activeNodeLabel = player.shoukaku?.node?.name || usedNodeName || 'auto';
           const controls = buildMusicControls(player);
+          const dubNote = autoDubWarning
+            ? '\n⚠️ *Video này có bật YouTube AI Auto-Dubbing; nếu bị nghe tiếng Anh do node Lavalink public, hãy tìm bằng tên thay vì dán link để bot tự lọc bản không lồng tiếng.*'
+            : '';
           if (wasPlaying) {
             await interaction.editReply({
-              content: `📋 **Đã thêm vào hàng đợi (Vị trí #${player.queue.length}):** [${song.title}](${song.uri}) \`[${formatDuration(song.length)}]\`\n🔊 Kênh thoại: **${memberVoiceChannel.name}**\n📡 Nguồn: **${source.toUpperCase()}** | 🖥️ Node: **${activeNodeLabel}**`,
+              content: `📋 **Đã thêm vào hàng đợi (Vị trí #${player.queue.length}):** [${song.title}](${song.uri}) \`[${formatDuration(song.length)}]\`\n🔊 Kênh thoại: **${memberVoiceChannel.name}**\n📡 Nguồn: **${source.toUpperCase()}** | 🖥️ Node: **${activeNodeLabel}**${dubNote}`,
               components: controls,
             });
           } else {
             await interaction.editReply({
-              content: `▶️ **Đang phát:** [${song.title}](${song.uri}) \`[${formatDuration(song.length)}]\`\n🔊 Kênh thoại: **${memberVoiceChannel.name}**\n📡 Nguồn: **${source.toUpperCase()}** | 🖥️ Node: **${activeNodeLabel}**`,
+              content: `▶️ **Đang phát:** [${song.title}](${song.uri}) \`[${formatDuration(song.length)}]\`\n🔊 Kênh thoại: **${memberVoiceChannel.name}**\n📡 Nguồn: **${source.toUpperCase()}** | 🖥️ Node: **${activeNodeLabel}**${dubNote}`,
               components: controls,
             });
           }
