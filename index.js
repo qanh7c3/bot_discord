@@ -228,6 +228,17 @@ const AUTOPLAY_POOL = [
   'nhạc acoustic Việt Nam nhẹ nhàng',
 ];
 
+const VI_DIACRITIC_RE = /[àáạảãâầấậẩẫăằắặẳẵèéẹẻẽêềếệểễìíịỉĩòóọỏõôồốộổỗơờớợởỡùúụủũưừứựửữỳýỵỷỹđ]/i;
+
+function pickBestTrack(tracks, query) {
+  if (!tracks || !tracks.length) return null;
+  if (VI_DIACRITIC_RE.test(query || '')) {
+    const viTrack = tracks.find((t) => VI_DIACRITIC_RE.test(t.title || ''));
+    if (viTrack) return viTrack;
+  }
+  return tracks[0];
+}
+
 function formatDuration(ms) {
   const totalSec = Math.max(0, Math.floor((ms || 0) / 1000));
   const h = Math.floor(totalSec / 3600);
@@ -341,7 +352,12 @@ async function findAutoplayTrack(player, mode) {
       return !history.has(t.identifier) && (!normTitle || !history.has(normTitle));
     });
     if (!candidates.length) return null;
-    const topPool = candidates.slice(0, Math.min(5, candidates.length));
+    let pool = candidates;
+    if (lastTrack?.title && VI_DIACRITIC_RE.test(lastTrack.title)) {
+      const viCandidates = candidates.filter((t) => VI_DIACRITIC_RE.test(t.title || ''));
+      if (viCandidates.length) pool = viCandidates;
+    }
+    const topPool = pool.slice(0, Math.min(5, pool.length));
     return topPool[Math.floor(Math.random() * topPool.length)];
   };
 
@@ -1131,13 +1147,18 @@ client.on(Events.InteractionCreate, async (interaction) => {
 
           player.data.set('isTTS', false);
           const wasPlaying = player.playing || player.paused;
+          const isDirectUrl = /^https?:\/\//i.test(question.trim());
+          const selectedTrack =
+            res.type === 'PLAYLIST'
+              ? res.tracks[0]
+              : pickBestTrack(res.tracks, isDirectUrl ? '' : question) || res.tracks[0];
 
           if (res.type === 'PLAYLIST') {
             const availableSlots = 20 - player.queue.length;
             const tracksToAdd = res.tracks.slice(0, availableSlots);
             for (const track of tracksToAdd) player.queue.add(track);
           } else {
-            player.queue.add(res.tracks[0]);
+            player.queue.add(selectedTrack);
           }
 
           if (!player.playing && !player.paused) {
@@ -1145,7 +1166,7 @@ client.on(Events.InteractionCreate, async (interaction) => {
             await player.play();
           }
 
-          const song = res.tracks[0];
+          const song = selectedTrack;
           const activeNodeLabel = player.shoukaku?.node?.name || usedNodeName || 'auto';
           const controls = buildMusicControls(player);
           if (wasPlaying) {
