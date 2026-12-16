@@ -235,27 +235,42 @@ async function hasYouTubeAutoDub(videoId) {
   if (!/^[a-zA-Z0-9_-]{11}$/.test(videoId || '')) return false;
   if (autoDubCache.has(videoId)) return autoDubCache.get(videoId);
 
+  const tStart = Date.now();
   let isDubbed = false;
+  let fetchedOk = false;
   try {
     const res = await fetch(`https://www.youtube.com/watch?v=${videoId}`, {
       headers: {
         'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
-        'Accept-Language': 'vi-VN,vi;q=0.9',
+        'Accept-Language': 'en-US,en;q=0.9',
         Cookie: 'CONSENT=YES+cb.20210328-17-p0.en+FX+667; SOCS=CAESEwgDEgk0ODE3Nzk3MjQaAmVuIAEaBgiA_LyaBg',
       },
-      signal: AbortSignal.timeout(3000),
+      signal: AbortSignal.timeout(5500),
     });
     if (res.ok) {
+      fetchedOk = true;
       const html = await res.text();
-      isDubbed = html.includes('"isAutoDubbed":true');
+      const streamDub = html.includes('"isAutoDubbed":true');
+      const panelDub =
+        html.includes('Audio tracks for some languages were automatically generated') ||
+        html.includes('"bodyHeader":{"content":"Auto-dubbed"}') ||
+        html.includes('"bodyHeader":{"content":"Lồng tiếng tự động"}');
+      isDubbed = streamDub || panelDub;
+      console.log(`[AutoDub] ${videoId}: dubbed=${isDubbed} (stream=${streamDub}, panel=${panelDub}, len=${html.length}, ${Date.now() - tStart}ms)`);
+    } else {
+      console.warn(`[AutoDub] ${videoId}: HTTP ${res.status} (${Date.now() - tStart}ms)`);
     }
-  } catch {}
-
-  if (autoDubCache.size >= 200) {
-    const oldest = autoDubCache.keys().next().value;
-    autoDubCache.delete(oldest);
+  } catch (err) {
+    console.warn(`[AutoDub] ${videoId}: fetch error (${err.message}, ${Date.now() - tStart}ms)`);
   }
-  autoDubCache.set(videoId, isDubbed);
+
+  if (fetchedOk) {
+    if (autoDubCache.size >= 200) {
+      const oldest = autoDubCache.keys().next().value;
+      autoDubCache.delete(oldest);
+    }
+    autoDubCache.set(videoId, isDubbed);
+  }
   return isDubbed;
 }
 
