@@ -125,27 +125,15 @@ client.rest.get = async (route, options) => {
 
 const Nodes = [
   {
-    name: 'naig-v4',
-    url: 'lavalink.naig.me:443',
-    auth: 'naig1229',
-    secure: true,
-  },
-  {
-    name: 'trinium-v4',
-    url: 'lavalink-v4.triniumhost.com:443',
-    auth: 'free',
+    name: 'serenetia-v4',
+    url: 'lavalinkv4.serenetia.com:443',
+    auth: 'https://seretia.link/discord',
     secure: true,
   },
   {
     name: 'vinster-v4',
     url: 'freelavalinkvinster.in:443',
     auth: 'youshallnotpass',
-    secure: true,
-  },
-  {
-    name: 'serenetia-v4',
-    url: 'lavalinkv4.serenetia.com:443',
-    auth: 'https://seretia.link/discord',
     secure: true,
   },
   {
@@ -157,15 +145,16 @@ const Nodes = [
 ];
 
 const NODE_META = {
-  'naig-v4': { capabilities: new Set(['youtube_music', 'youtube', 'http']), bias: 0 },
-  'trinium-v4': { capabilities: new Set(['youtube_music', 'youtube', 'http']), bias: 10 },
-  'vinster-v4': { capabilities: new Set(['youtube_music', 'youtube', 'spotify', 'http']), bias: 20 },
-  'serenetia-v4': { capabilities: new Set(['youtube_music', 'youtube', 'spotify', 'soundcloud', 'http']), bias: 30 },
+  'serenetia-v4': { capabilities: new Set(['youtube_music', 'youtube', 'spotify', 'soundcloud', 'http']), bias: 0 },
+  'vinster-v4': { capabilities: new Set(['youtube_music', 'youtube', 'spotify', 'http']), bias: 15 },
   'millohost-v4': { capabilities: new Set(['youtube_music', 'youtube', 'spotify', 'soundcloud', 'http']), bias: 2000 },
 };
 
+const nodeCooldowns = new Map();
+const guildFailoverLocks = new Set();
+
 /**
- * Score a connected Lavalink node by live load, CPU, dropped frames, and tier bias (lower is smoother).
+ * Score a connected Lavalink node by live load, CPU, dropped frames, cooldown, and tier bias (lower is smoother).
  */
 function scoreNode(node) {
   const meta = NODE_META[node.name] || { bias: 100 };
@@ -175,7 +164,8 @@ function scoreNode(node) {
   const sysLoad = stats.cpu?.systemLoad || 0;
   const deficit = stats.frameStats?.deficit || 0;
   const nulled = stats.frameStats?.nulled || 0;
-  return playing * 3 + lavaLoad * 500 + sysLoad * 100 + deficit * 50 + nulled * 25 + meta.bias;
+  const cooldownPenalty = (nodeCooldowns.get(node.name) || 0) > Date.now() ? 5000 : 0;
+  return playing * 3 + lavaLoad * 500 + sysLoad * 100 + deficit * 50 + nulled * 25 + cooldownPenalty + meta.bias;
 }
 
 /**
@@ -352,9 +342,10 @@ async function findAutoplayTrack(player, mode) {
   if (mode === 'similar' && lastTrack) {
     if (/^[a-zA-Z0-9_-]{11}$/.test(lastTrack.identifier || '')) {
       const mixUrl = `https://www.youtube.com/watch?v=${lastTrack.identifier}&list=RD${lastTrack.identifier}`;
-      const mixRes = await kazagumo
-        .search(mixUrl, { requester: lastTrack.requester, nodeName })
-        .catch(() => null);
+      const mixRes = await Promise.race([
+        kazagumo.search(mixUrl, { requester: lastTrack.requester, nodeName }).catch(() => null),
+        new Promise((resolve) => setTimeout(() => resolve(null), 4000)),
+      ]);
       const picked = pickUnplayed(mixRes?.tracks);
       if (picked) {
         return { track: picked, reason: 'Gợi ý tương tự (YouTube Mix)' };
@@ -387,8 +378,8 @@ async function findAutoplayTrack(player, mode) {
 }
 
 async function failoverPlayerTrack(player, reasonLabel) {
-  if (!player) return;
-  const track = player.queue.current;
+  if (!player || guildFailoverLocks.has(player.guildId)) return;
+  const track = player.queue.current || player.getPrevious(false) || player.data.get('lastMusicTrack');
   if (!track) return;
 
   const trackKey = track.uri || track.title || 'unknown';
@@ -399,13 +390,20 @@ async function failoverPlayerTrack(player, reasonLabel) {
   if (!nextNode) return;
 
   const { guildId, voiceId, textId, loop } = player;
+  if (!voiceId) return;
+
   const autoplayMode = player.data.get('autoplayMode') || 'off';
   const playedHistory = player.data.get('playedHistory');
   const lastMusicTrack = player.data.get('lastMusicTrack');
   const remainingQueue = [...player.queue];
 
+  guildFailoverLocks.add(guildId);
   try {
-    player.destroy();
+    if (player.state !== 2 && player.state !== 3) {
+      await player.destroy().catch(() => {});
+    }
+    await new Promise((r) => setTimeout(r, 350));
+
     const newPlayer = await kazagumo.createPlayer({
       guildId,
       textId,
@@ -457,20 +455,33 @@ async function failoverPlayerTrack(player, reasonLabel) {
     }
   } catch (err) {
     console.error('Lỗi auto-failover:', err.message);
+  } finally {
+    guildFailoverLocks.delete(guildId);
   }
 }
 
 kazagumo.on('playerException', (player, data) => {
-  console.error(`Lavalink playerException [${player.shoukaku?.node?.name}]:`, data?.exception?.message || data);
+  const failedNode = player.shoukaku?.node?.name;
+  console.error(`Lavalink playerException [${failedNode}]:`, data?.exception?.message || data);
+  if (failedNode) {
+    nodeCooldowns.set(failedNode, Date.now() + 15 * 60 * 1000);
+  }
+  player.data.set('failoverInProgress', true);
   failoverPlayerTrack(player, data?.exception?.message || 'Track exception');
 });
 
 kazagumo.on('playerStuck', (player, data) => {
-  console.warn(`Lavalink playerStuck [${player.shoukaku?.node?.name}]: threshold ${data?.thresholdMs}ms`);
+  const failedNode = player.shoukaku?.node?.name;
+  console.warn(`Lavalink playerStuck [${failedNode}]: threshold ${data?.thresholdMs}ms`);
+  if (failedNode) {
+    nodeCooldowns.set(failedNode, Date.now() + 15 * 60 * 1000);
+  }
+  player.data.set('failoverInProgress', true);
   failoverPlayerTrack(player, `Track stuck ${data?.thresholdMs || ''}ms`);
 });
 
 kazagumo.on('playerEmpty', async (player) => {
+  if (player.data.get('failoverInProgress') || guildFailoverLocks.has(player.guildId)) return;
   if (player.data.get('handlingEmpty')) return;
   player.data.set('handlingEmpty', true);
 
@@ -478,7 +489,7 @@ kazagumo.on('playerEmpty', async (player) => {
     const autoplayMode = player.data.get('autoplayMode') || 'off';
     if (!player.data.get('isTTS') && (autoplayMode === 'similar' || autoplayMode === 'random')) {
       const picked = await findAutoplayTrack(player, autoplayMode);
-      if (picked?.track && player.state !== 3 && player.voiceId && player.queue.length === 0) {
+      if (picked?.track && player.state !== 2 && player.state !== 3 && player.voiceId && player.queue.length === 0) {
         player.queue.add(picked.track);
         player.data.set('autoplayAnnouncement', picked.reason);
         await player.play();
@@ -492,8 +503,9 @@ kazagumo.on('playerEmpty', async (player) => {
   }
 
   setTimeout(() => {
-    if (!player.playing && !player.paused && !player.queue.current && !player.queue.length) {
-      player.destroy();
+    if (player.data.get('failoverInProgress') || guildFailoverLocks.has(player.guildId)) return;
+    if (!player.playing && !player.paused && !player.queue.current && !player.queue.length && player.state !== 2 && player.state !== 3) {
+      player.destroy().catch(() => {});
     }
   }, 2500);
 });
